@@ -19,7 +19,7 @@ def report_cmd():
 @click.option('--building', help='楼栋名称')
 @click.option('--output', '-o', type=click.Path(), help='输出报告文件路径')
 @click.option('--format', 'fmt', type=click.Choice(['txt', 'md']), default='txt', help='报告格式')
-@click.option('--threshold', default=0, type=float, help='能耗异常阈值（%）')
+@click.option('--threshold', default=0, type=float, help='能耗异常变化阈值（%），仅显示变化幅度超过此值的异常和重点项')
 def report_generate(start_date, end_date, building, output, fmt, threshold):
     """生成完整巡检报告"""
     df = get_filtered_data(start_date, end_date, building=building)
@@ -31,6 +31,13 @@ def report_generate(start_date, end_date, building, output, fmt, threshold):
     report = build_report(df, start_date, end_date, building, threshold)
     
     report_text = format_report(report, fmt)
+    
+    if threshold > 0:
+        filter_info = report.get('filter_info', {})
+        click.echo(f"\n阈值筛选说明（变化幅度 > {threshold}%）:")
+        click.echo(f"  - 异常记录: 原 {filter_info.get('original_anomalies', 0)} 条，筛选后 {filter_info.get('filtered_anomalies', 0)} 条，移除 {filter_info.get('removed_anomalies', 0)} 条")
+        click.echo(f"  - 节能建议: 原 {filter_info.get('original_suggestions', 0)} 条，筛选后 {filter_info.get('filtered_suggestions', 0)} 条，移除 {filter_info.get('removed_suggestions', 0)} 条")
+        click.echo(f"  - 能耗排名: 原 {filter_info.get('original_rankings', 0)} 条，筛选后 {filter_info.get('filtered_rankings', 0)} 条，移除 {filter_info.get('removed_rankings', 0)} 条")
     
     if output:
         with open(output, 'w', encoding='utf-8') as f:
@@ -176,13 +183,65 @@ def report_notification(start_date, end_date, building, recipient, output):
         click.echo(content)
 
 
+def calculate_change_percent(value, baseline):
+    if baseline == 0:
+        return 100.0 if value > 0 else 0.0
+    return abs((value - baseline) / baseline) * 100
+
+
 def build_report(df, start_date, end_date, building, threshold):
     anomalies, _ = validate_meter_readings(df)
     anomalies += check_missing_periods(df)
     suggestions = generate_suggestions(df)
+    all_rankings = calculate_ranking(df, 'building')
+    
+    original_anomalies = len(anomalies)
+    original_suggestions = len(suggestions)
+    original_rankings = len(all_rankings)
     
     if threshold > 0:
-        suggestions = [s for s in suggestions if s.potential_saving_yuan >= threshold]
+        filtered_anomalies = []
+        for a in anomalies:
+            change_percent = 0
+            if a.anomaly_type == "突增异常" and a.expected_value and a.reading_value:
+                change_percent = calculate_change_percent(a.reading_value, a.expected_value)
+            elif a.anomaly_type == "反向读数" and a.expected_value and a.reading_value:
+                change_percent = calculate_change_percent(a.expected_value, a.reading_value)
+            elif a.severity == "高":
+                change_percent = threshold + 1
+            else:
+                change_percent = 0
+            
+            a._change_percent = change_percent
+            if change_percent >= threshold:
+                filtered_anomalies.append(a)
+        anomalies = filtered_anomalies
+        
+        filtered_suggestions = []
+        for s in suggestions:
+            change_percent = 0
+            if s.baseline_consumption and s.potential_saving_kwh:
+                change_percent = calculate_change_percent(s.baseline_consumption - s.potential_saving_kwh, s.baseline_consumption)
+            elif s.priority == "高":
+                change_percent = threshold + 1
+            elif s.potential_saving_kwh > 0:
+                change_percent = 50.0
+            else:
+                change_percent = 0
+            
+            s._change_percent = change_percent
+            if change_percent >= threshold:
+                filtered_suggestions.append(s)
+        suggestions = filtered_suggestions
+        
+        filtered_rankings = []
+        avg_consumption = sum(r.total_consumption for r in all_rankings) / len(all_rankings) if all_rankings else 0
+        for r in all_rankings:
+            change_percent = calculate_change_percent(r.total_consumption, avg_consumption)
+            r._change_percent = change_percent
+            if change_percent >= threshold:
+                filtered_rankings.append(r)
+        all_rankings = filtered_rankings
     
     price_df = execute_query("SELECT * FROM electricity_prices")
     avg_price = 0.8
@@ -211,20 +270,37 @@ def build_report(df, start_date, end_date, building, threshold):
         'high_severity_count': high_severity,
         'suggestion_count': len(suggestions),
         'potential_saving_yuan': total_saving_yuan,
-        'generated_at': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        'generated_at': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        'threshold_applied': threshold > 0,
+        'threshold_percent': threshold
+    }
+    
+    filter_info = {
+        'threshold_percent': threshold,
+        'original_anomalies': original_anomalies,
+        'filtered_anomalies': len(anomalies),
+        'removed_anomalies': original_anomalies - len(anomalies),
+        'original_suggestions': original_suggestions,
+        'filtered_suggestions': len(suggestions),
+        'removed_suggestions': original_suggestions - len(suggestions),
+        'original_rankings': original_rankings,
+        'filtered_rankings': len(all_rankings),
+        'removed_rankings': original_rankings - len(all_rankings)
     }
     
     return {
         'summary': summary,
         'anomalies': anomalies,
         'suggestions': suggestions,
-        'rankings': calculate_ranking(df, 'building')[:10],
-        'peak_analyses': analyze_peak(df)[:7]
+        'rankings': all_rankings[:10],
+        'peak_analyses': analyze_peak(df)[:7],
+        'filter_info': filter_info
     }
 
 
 def format_report(report, fmt='txt'):
     s = report['summary']
+    filter_info = report.get('filter_info', {})
     
     if fmt == 'md':
         return format_report_md(report)
@@ -236,6 +312,15 @@ def format_report(report, fmt='txt'):
     lines.append(f"报告生成时间: {s['generated_at']}")
     lines.append(f"统计周期: {s['start_date']} 至 {s['end_date']}")
     lines.append(f"统计范围: {s['scope']}")
+    
+    if s.get('threshold_applied', False):
+        lines.append(f"筛选阈值: 能耗变化幅度 > {s['threshold_percent']}%")
+        if filter_info:
+            lines.append("筛选明细:")
+            lines.append(f"  - 异常记录: 原 {filter_info['original_anomalies']} 条，筛选后 {filter_info['filtered_anomalies']} 条，移除 {filter_info['removed_anomalies']} 条")
+            lines.append(f"  - 节能建议: 原 {filter_info['original_suggestions']} 条，筛选后 {filter_info['filtered_suggestions']} 条，移除 {filter_info['removed_suggestions']} 条")
+            lines.append(f"  - 能耗排名: 原 {filter_info['original_rankings']} 条，筛选后 {filter_info['filtered_rankings']} 条，移除 {filter_info['removed_rankings']} 条")
+    
     lines.append("")
     
     lines.append("一、巡检摘要")
@@ -275,6 +360,7 @@ def format_report(report, fmt='txt'):
 
 def format_report_md(report):
     s = report['summary']
+    filter_info = report.get('filter_info', {})
     
     lines = []
     lines.append("# 楼宇能耗巡检报告")
@@ -282,6 +368,16 @@ def format_report_md(report):
     lines.append(f"> 报告生成时间: {s['generated_at']}")
     lines.append(f"> 统计周期: {s['start_date']} 至 {s['end_date']}")
     lines.append(f"> 统计范围: {s['scope']}")
+    
+    if s.get('threshold_applied', False):
+        lines.append(f"> 筛选阈值: 能耗变化幅度 > {s['threshold_percent']}%")
+        if filter_info:
+            lines.append(">")
+            lines.append("> **筛选明细:**")
+            lines.append(f"> - 异常记录: 原 {filter_info['original_anomalies']} 条，筛选后 {filter_info['filtered_anomalies']} 条，移除 {filter_info['removed_anomalies']} 条")
+            lines.append(f"> - 节能建议: 原 {filter_info['original_suggestions']} 条，筛选后 {filter_info['filtered_suggestions']} 条，移除 {filter_info['removed_suggestions']} 条")
+            lines.append(f"> - 能耗排名: 原 {filter_info['original_rankings']} 条，筛选后 {filter_info['filtered_rankings']} 条，移除 {filter_info['removed_rankings']} 条")
+    
     lines.append("")
     
     lines.append("## 一、巡检摘要")

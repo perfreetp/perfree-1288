@@ -82,10 +82,12 @@ def print_bar(value: float, max_value: float, width: int = 20) -> str:
 
 
 def format_kwh(value: float) -> str:
-    if value >= 10000:
+    if value >= 10000000:
+        return f"{value/10000:.2f} 万kWh"
+    elif value >= 10000:
         return f"{value/10000:.2f} 万kWh"
     elif value >= 1000:
-        return f"{value/1000:.2f} kWh"
+        return f"{value:,.0f} kWh"
     else:
         return f"{value:.2f} kWh"
 
@@ -94,7 +96,7 @@ def format_yuan(value: float) -> str:
     if value >= 10000:
         return f"{value/10000:.2f} 万元"
     elif value >= 1000:
-        return f"{value/1000:.2f} 千元"
+        return f"{value:,.0f} 元"
     else:
         return f"{value:.2f} 元"
 

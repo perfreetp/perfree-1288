@@ -221,7 +221,47 @@ def import_meters(file_path, sheet):
         return
     
     clean_df = pd.DataFrame(clean_df)
-    anomalies, clean_df = validate_meter_readings(clean_df)
+    
+    meter_ids = clean_df['meter_id'].unique().tolist()
+    if meter_ids:
+        placeholders = ','.join('?' * len(meter_ids))
+        last_readings = execute_query(f"""
+            SELECT m1.* FROM meter_readings m1
+            INNER JOIN (
+                SELECT meter_id, MAX(reading_date || ' ' || reading_time) as max_dt
+                FROM meter_readings
+                WHERE meter_id IN ({placeholders})
+                GROUP BY meter_id
+            ) m2 ON m1.meter_id = m2.meter_id AND (m1.reading_date || ' ' || m1.reading_time) = m2.max_dt
+        """, meter_ids)
+        
+        if last_readings:
+            historical_data = []
+            for lr in last_readings:
+                historical_data.append({
+                    'meter_id': lr[1],
+                    'room_number': lr[2],
+                    'building_name': lr[3],
+                    'reading_date': lr[4],
+                    'reading_time': lr[5],
+                    'reading_value': lr[6],
+                    'equipment_type': lr[9],
+                    '_is_historical': True
+                })
+            
+            if historical_data:
+                historical_df = pd.DataFrame(historical_data)
+                clean_df['_is_historical'] = False
+                combined_df = pd.concat([historical_df, clean_df], ignore_index=True)
+                anomalies, clean_df = validate_meter_readings(combined_df)
+                clean_df = clean_df[clean_df['_is_historical'] == False].copy()
+                clean_df = clean_df.drop(columns=['_is_historical'])
+            else:
+                anomalies, clean_df = validate_meter_readings(clean_df)
+        else:
+            anomalies, clean_df = validate_meter_readings(clean_df)
+    else:
+        anomalies, clean_df = validate_meter_readings(clean_df)
     
     params_list = []
     for _, row in clean_df.iterrows():

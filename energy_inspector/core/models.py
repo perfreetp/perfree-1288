@@ -126,6 +126,7 @@ class Suggestion:
     potential_saving_yuan: float
     priority: str
     implementation_difficulty: str
+    baseline_consumption: Optional[float] = None
 
 
 @dataclass

@@ -116,7 +116,11 @@ def analyze_peak(df: pd.DataFrame) -> List[PeakAnalysis]:
     for date in sorted(df['reading_date'].unique()):
         day_df = df[df['reading_date'] == date]
         
-        hour_avg = day_df.groupby('hour')['consumption'].mean().reindex(range(24), fill_value=0)
+        hour_avg = day_df.groupby('hour')['consumption'].mean()
+        available_hours = sorted(hour_avg.index.tolist())
+        
+        if not available_hours:
+            continue
         
         peak_hour = hour_avg.idxmax()
         valley_hour = hour_avg.idxmin()
@@ -124,21 +128,28 @@ def analyze_peak(df: pd.DataFrame) -> List[PeakAnalysis]:
         valley_load = hour_avg.min()
         avg_load = hour_avg.mean()
         
-        std = hour_avg.std()
-        peak_periods = [f"{h:02d}:00-{h+1:02d}:00" for h in range(24) if hour_avg[h] > avg_load + std * 0.5]
-        valley_periods = [f"{h:02d}:00-{h+1:02d}:00" for h in range(24) if hour_avg[h] < avg_load - std * 0.3]
+        std = hour_avg.std() if len(hour_avg) > 1 else 0
+        
+        peak_periods = []
+        valley_periods = []
+        for h in available_hours:
+            if std > 0 and hour_avg[h] > avg_load + std * 0.5:
+                peak_periods.append(f"{h:02d}:00-{h+1:02d}:00")
+            if std > 0 and hour_avg[h] < avg_load - std * 0.3:
+                valley_periods.append(f"{h:02d}:00-{h+1:02d}:00")
         
         shiftable = []
-        for h in range(24):
-            if hour_avg[h] > avg_load + std * 0.3:
-                possible_valleys = [v for v in range(24) if hour_avg[v] < avg_load - std * 0.2]
-                if possible_valleys:
-                    best_valley = min(possible_valleys, key=lambda v: abs(v - h) if abs(v - h) > 4 else 100)
-                    shiftable.append({
-                        'peak_period': f"{h:02d}:00-{h+1:02d}:00",
-                        'suggested_valley': f"{best_valley:02d}:00-{best_valley+1:02d}:00",
-                        'load_reduction_potential': round(hour_avg[h] - avg_load, 2)
-                    })
+        if std > 0:
+            for h in available_hours:
+                if hour_avg[h] > avg_load + std * 0.3:
+                    possible_valleys = [v for v in available_hours if hour_avg[v] < avg_load - std * 0.2 and abs(v - h) > 4]
+                    if possible_valleys:
+                        best_valley = min(possible_valleys, key=lambda v: abs(v - h))
+                        shiftable.append({
+                            'peak_period': f"{h:02d}:00-{h+1:02d}:00",
+                            'suggested_valley': f"{best_valley:02d}:00-{best_valley+1:02d}:00",
+                            'load_reduction_potential': round(hour_avg[h] - avg_load, 2)
+                        })
         
         max_demand = day_df.groupby('datetime')['consumption'].sum().max()
         
@@ -276,18 +287,18 @@ def generate_suggestions(df: pd.DataFrame) -> List[Suggestion]:
     df['hour'] = df['datetime'].dt.hour
     df['is_peak'] = df['hour'].apply(lambda x: 8 <= x < 22)
     
-    building_room_avg = df.groupby(['building_name', 'room_number'])['consumption'].mean().to_dict()
+    building_room_total = df.groupby(['building_name', 'room_number'])['consumption'].sum().to_dict()
     
     for (building, room), room_df in df.groupby(['building_name', 'room_number']):
-        room_avg = building_room_avg.get((building, room), 0)
-        if room_avg == 0:
+        baseline = building_room_total.get((building, room), 0)
+        if baseline == 0:
             continue
         
         usage = room_df['usage'].iloc[0] if 'usage' in room_df.columns else '未知'
         area = room_df['area'].iloc[0] if 'area' in room_df.columns and pd.notna(room_df['area'].iloc[0]) else 0
         
         if area > 0:
-            per_area = room_df['consumption'].sum() / area
+            per_area = baseline / area
             if per_area > 15:
                 saving = (per_area - 10) * area * 0.3
                 suggestions.append(Suggestion(
@@ -298,7 +309,8 @@ def generate_suggestions(df: pd.DataFrame) -> List[Suggestion]:
                     potential_saving_kwh=round(saving, 2),
                     potential_saving_yuan=round(saving * avg_price, 2),
                     priority="高",
-                    implementation_difficulty="低"
+                    implementation_difficulty="低",
+                    baseline_consumption=round(baseline, 2)
                 ))
         
         night_usage = room_df[(room_df['hour'] >= 22) | (room_df['hour'] < 6)]['consumption'].sum()
@@ -313,7 +325,8 @@ def generate_suggestions(df: pd.DataFrame) -> List[Suggestion]:
                 potential_saving_kwh=round(night_usage * 0.5, 2),
                 potential_saving_yuan=round(night_usage * 0.5 * avg_price, 2),
                 priority="中",
-                implementation_difficulty="低"
+                implementation_difficulty="低",
+                baseline_consumption=round(baseline, 2)
             ))
         
         peak_usage = room_df[room_df['is_peak']]['consumption'].sum()
@@ -327,7 +340,8 @@ def generate_suggestions(df: pd.DataFrame) -> List[Suggestion]:
                 potential_saving_kwh=round(peak_usage * 0.1, 2),
                 potential_saving_yuan=round(peak_usage * 0.1 * avg_price, 2),
                 priority="中",
-                implementation_difficulty="中"
+                implementation_difficulty="中",
+                baseline_consumption=round(baseline, 2)
             ))
         
         if usage in ['实验室', '实验']:
@@ -345,7 +359,8 @@ def generate_suggestions(df: pd.DataFrame) -> List[Suggestion]:
                         potential_saving_kwh=round(off_hour_avg * 10 * 30, 2),
                         potential_saving_yuan=round(off_hour_avg * 10 * 30 * avg_price, 2),
                         priority="高",
-                        implementation_difficulty="低"
+                        implementation_difficulty="低",
+                        baseline_consumption=round(baseline, 2)
                     ))
     
     return suggestions

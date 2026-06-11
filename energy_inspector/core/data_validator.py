@@ -19,7 +19,7 @@ def validate_meter_readings(df: pd.DataFrame, spike_threshold: float = 2.0) -> T
     df['consumption'] = df.apply(
         lambda row: row['reading_value'] - row['previous_value'] 
         if pd.notna(row['previous_value']) and row['reading_value'] >= row['previous_value']
-        else row['reading_value'], axis=1
+        else 0, axis=1
     )
     
     for idx, row in df.iterrows():
